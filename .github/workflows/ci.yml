@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    name: Backend (Ruff, mypy, pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv python install 3.12
+      - run: uv sync --frozen
+      - name: Ruff (lint)
+        run: uv run ruff check .
+      - name: Ruff (format)
+        run: uv run ruff format --check .
+      - name: mypy
+        run: uv run mypy app tests
+      - name: pytest
+        run: uv run pytest
+
+  docker:
+    name: Docker Compose (GET /health)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Construire et démarrer la stack
+        run: docker compose up -d --build --wait
+      - name: Vérifier GET /health
+        run: curl --fail --silent --show-error http://localhost:8000/health
+      - name: Arrêter la stack
+        if: always()
+        run: docker compose down -v
