@@ -65,6 +65,11 @@ def upgrade() -> None:
         sa.Column("operator", sa.Text),
         sa.Column("direction", sa.Text),
         sa.Column("station_id", sa.Integer, sa.ForeignKey("stations.id"), nullable=False),
+        # Codes d'arrêt Infrabel (OP1_COD à l'arrivée, THOP1_COD au départ) :
+        # D et P = passage sans arrêt, vide = origine ou terminus.
+        sa.Column("arr_code", sa.Text),
+        sa.Column("dep_code", sa.Text),
+        sa.Column("is_stop", sa.Boolean, nullable=False),
         sa.Column("line_no_arr", sa.Text),
         sa.Column("line_no_dep", sa.Text),
         sa.Column("planned_arr", sa.DateTime(timezone=True)),
@@ -76,11 +81,26 @@ def upgrade() -> None:
         sa.Column("import_run_id", sa.BigInteger, sa.ForeignKey("import_runs.id"), nullable=False),
     )
     op.create_index("ix_stop_events_service_date", "stop_events", ["service_date"])
+    # (date, train, point d'arrêt) n'est pas unique : un train peut repasser au même
+    # point (boucles). L'heure prévue lève l'ambiguïté (0 doublon sur octobre 2026).
+    op.create_index(
+        "ux_stop_events_passage",
+        "stop_events",
+        [
+            "service_date",
+            "train_no",
+            "station_id",
+            sa.text("COALESCE(planned_arr, planned_dep)"),
+        ],
+        unique=True,
+    )
     op.create_index("ix_stop_events_station_date", "stop_events", ["station_id", "service_date"])
     op.create_index("ix_stop_events_train_date", "stop_events", ["train_no", "service_date"])
 
     # Agrégats journaliers par gare, recalculés pour les jours touchés par un import.
-    # Seuil de ponctualité Infrabel : un train est à l'heure sous 6 minutes (360 s).
+    # Seuls les vrais arrêts comptent (pas les passages D/P). Seuil de ponctualité
+    # Infrabel : un train est à l'heure sous 6 minutes (360 s). Les retards aberrants
+    # (hors de -1 h à +12 h) sont gardés dans stop_events mais exclus des agrégats.
     op.create_table(
         "daily_stats",
         sa.Column("service_date", sa.Date, primary_key=True),

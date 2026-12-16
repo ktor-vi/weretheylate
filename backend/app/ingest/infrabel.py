@@ -35,6 +35,12 @@ CHUNK_SIZE = 1 << 20
 # Verrou consultatif : deux imports ne tournent jamais en même temps.
 ADVISORY_LOCK_KEY = 0x57524C54  # "WRLT"
 LATE_THRESHOLD_S = 360
+# Bornes des retards plausibles pour les agrégats (le fichier contient des valeurs
+# jusqu'à -46 h ; la nuit du changement d'heure donne ±3600 s).
+DELAY_MIN_S = -3600
+DELAY_MAX_S = 12 * 3600
+# Codes d'arrêt signifiant « passage sans arrêt ».
+NON_STOP_CODES = ("D", "P")
 
 # Colonnes du fichier Infrabel. Les obligatoires font échouer l'import si absentes ;
 # les autres valent NULL si le fichier ne les a pas.
@@ -43,6 +49,8 @@ OPTIONAL_COLUMNS = (
     "RELATION",
     "TRAIN_SERV",
     "RELATION_DIRECTION",
+    "OP1_COD",
+    "THOP1_COD",
     "LINE_NO_ARR",
     "LINE_NO_DEP",
     "PLANNED_DATE_ARR",
@@ -185,6 +193,10 @@ def _parsed_select(columns: list[str]) -> sql.Composable:
             {direction} AS direction,
             ({ptcar_no})::integer AS station_id,
             {station_name} AS station_name,
+            {arr_code} AS arr_code,
+            {dep_code} AS dep_code,
+            NOT (COALESCE({arr_code}, '') IN ({non_stop})
+                 AND COALESCE({dep_code}, '') IN ({non_stop})) AS is_stop,
             {line_no_arr} AS line_no_arr,
             {line_no_dep} AS line_no_dep,
             {planned_arr} AS planned_arr,
@@ -203,6 +215,9 @@ def _parsed_select(columns: list[str]) -> sql.Composable:
         direction=_txt(c, "RELATION_DIRECTION"),
         ptcar_no=_txt(c, "PTCAR_NO"),
         station_name=_txt(c, "PTCAR_LG_NM_NL"),
+        arr_code=_txt(c, "OP1_COD"),
+        dep_code=_txt(c, "THOP1_COD"),
+        non_stop=sql.SQL(", ").join(sql.Literal(code) for code in NON_STOP_CODES),
         line_no_arr=_txt(c, "LINE_NO_ARR"),
         line_no_dep=_txt(c, "LINE_NO_DEP"),
         planned_arr=_timestamp(c, "PLANNED_DATE_ARR", "PLANNED_TIME_ARR"),
@@ -351,10 +366,12 @@ def _import(
             """
             INSERT INTO stop_events (
                 service_date, train_no, relation, operator, direction, station_id,
-                line_no_arr, line_no_dep, planned_arr, real_arr, planned_dep, real_dep,
+                arr_code, dep_code, is_stop, line_no_arr, line_no_dep,
+                planned_arr, real_arr, planned_dep, real_dep,
                 delay_arr_s, delay_dep_s, import_run_id)
             SELECT service_date, train_no, relation, operator, direction, station_id,
-                line_no_arr, line_no_dep, planned_arr, real_arr, planned_dep, real_dep,
+                arr_code, dep_code, is_stop, line_no_arr, line_no_dep,
+                planned_arr, real_arr, planned_dep, real_dep,
                 delay_arr_s, delay_dep_s, %s
             FROM parsed
             """,
@@ -369,15 +386,19 @@ def _import(
             total_delay_arr_s, max_delay_arr_s)
         SELECT service_date, station_id,
             count(*),
-            count(delay_arr_s),
-            count(*) FILTER (WHERE delay_arr_s >= %s),
-            COALESCE(sum(delay_arr_s), 0),
-            max(delay_arr_s)
-        FROM stop_events
-        WHERE service_date IN (SELECT service_date FROM touched_dates)
+            count(delay),
+            count(*) FILTER (WHERE delay >= %(late)s),
+            COALESCE(sum(delay), 0),
+            max(delay)
+        FROM (
+            SELECT service_date, station_id,
+                CASE WHEN delay_arr_s BETWEEN %(lo)s AND %(hi)s THEN delay_arr_s END AS delay
+            FROM stop_events
+            WHERE service_date IN (SELECT service_date FROM touched_dates) AND is_stop
+        ) AS stops
         GROUP BY service_date, station_id
         """,
-        (LATE_THRESHOLD_S,),
+        {"late": LATE_THRESHOLD_S, "lo": DELAY_MIN_S, "hi": DELAY_MAX_S},
     )
 
     span = conn.execute("SELECT min(service_date), max(service_date) FROM parsed").fetchone()
